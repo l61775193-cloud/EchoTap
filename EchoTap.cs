@@ -1,9 +1,8 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using Forms = System.Windows.Forms;
 using System.Windows.Shapes;
 using System.Windows.Input;
@@ -17,8 +16,8 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("EchoTap")]
 [assembly: AssemblyProduct("EchoTap")]
-[assembly: AssemblyVersion("2.0.2.0")]
-[assembly: AssemblyFileVersion("2.0.2.0")]
+[assembly: AssemblyVersion("2.0.9.0")]
+[assembly: AssemblyFileVersion("2.0.9.0")]
 
 namespace EchoTap {
     // One level per 50 ms of microphone input. The middle bar leads,
@@ -36,8 +35,23 @@ namespace EchoTap {
         }
     }
 
+    // Two cascaded filters keep position and velocity continuous across audio blocks.
+    sealed class Motion {
+        double guide;
+        public double Value {get;private set;}
+        public Motion(double initial) {guide=Value=initial;}
+        public double Advance(double target,double dt) {
+            double step=Math.Max(0,dt)/(target>guide ? .041 : .061);
+            double decay=Math.Exp(-step);
+            Value=target+(Value-target+(guide-target)*step)*decay;
+            guide=target+(guide-target)*decay;
+            return Value;
+        }
+    }
     sealed class WaveMeter : StackPanel {
         readonly WaveLevels levels=new WaveLevels();
+        readonly Motion halo=new Motion(0);
+        readonly Motion[] smooth=new Motion[5];
         readonly Rectangle[] bars=new Rectangle[5];
         readonly TextBlock clock=new TextBlock {
             Text="0:00",FontSize=11,FontFamily=new FontFamily("Segoe UI"),
@@ -49,7 +63,8 @@ namespace EchoTap {
             HorizontalAlignment=HorizontalAlignment.Center;
             var strip=new StackPanel {Orientation=Orientation.Horizontal,Height=26};
             for(int i=0;i<bars.Length;i++) {
-                bars[i]=new Rectangle {Width=4.2,Height=4.2,RadiusX=2.1,RadiusY=2.1,
+                smooth[i]=new Motion(4.2);
+                bars[i]=new Rectangle {Width=3.8,Height=4.2,RadiusX=1.9,RadiusY=1.9,
                     VerticalAlignment=VerticalAlignment.Center,Fill=Brushes.White,
                     Margin=new Thickness(1.35,0,1.35,0)};
                 strip.Children.Add(bars[i]);
@@ -57,11 +72,14 @@ namespace EchoTap {
             Children.Add(strip);
             Children.Add(clock);
         }
-        public double Update(int peak,string stamp) {
+        public void Update(int peak,string stamp) {
             levels.Push(peak);
-            for(int i=0;i<bars.Length;i++) bars[i].Height=levels.Height(i);
             if(clock.Text!=stamp) clock.Text=stamp;
-            return levels.Level;
+        }
+        public double Animate(double dt) {
+            for(int i=0;i<bars.Length;i++)
+                bars[i].Height=smooth[i].Advance(levels.Height(i),dt);
+            return halo.Advance(levels.Level,dt);
         }
     }
 
@@ -69,6 +87,8 @@ namespace EchoTap {
         public double X=-1,Y=-1;
         public int Button=2,Device=-1;
         public bool Paste=true,Copy=true,Mp3=true,Limit=true;
+        public PasteProfiles Profiles=new PasteProfiles();
+        public PlaybackMode PlaybackVolume=PlaybackMode.Reduce;
         static readonly string path=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"preferences.xml");
         public static Options Load() {
             try { using(var f=File.OpenRead(path)) return (Options)new XmlSerializer(typeof(Options)).Deserialize(f); }
@@ -83,13 +103,13 @@ namespace EchoTap {
     sealed class Widget : Window {
         readonly Options prefs;
         readonly Border disc=new Border {CornerRadius=new CornerRadius(40),Width=56,Height=56};
-        readonly Ellipse pulse=new Ellipse {Fill=Ink("#8973FF"),Opacity=.30,Visibility=Visibility.Hidden};
+        readonly Ellipse pulse=new Ellipse {Fill=Ink("#8EAFC0"),Opacity=.14,Visibility=Visibility.Hidden};
+        readonly Stopwatch animation=new Stopwatch();
+        double previousTime;
         WaveMeter meter;
         readonly DispatcherTimer timer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(50)};
-        readonly DispatcherTimer dismiss=new DispatcherTimer();
+        readonly DispatcherTimer resetBadge=new DispatcherTimer();
         readonly Forms.NotifyIcon tray=new Forms.NotifyIcon();
-        readonly ScaleTransform zoom=new ScaleTransform();
-        int transition;
         readonly MediaPlayer player=new MediaPlayer();
         readonly ContextMenu choices=new ContextMenu();
         readonly TextBlock status=new TextBlock {Foreground=Brushes.White,TextWrapping=TextWrapping.Wrap,MaxWidth=340};
@@ -99,9 +119,45 @@ namespace EchoTap {
         readonly Button settings=new Button();
         Buttons buttons;
         Capture capture;
+        readonly Playback playback=new Playback();
         Destination target;
         bool saving,dragged,quitting;
-        Point origin;
+        Point origin,dragStart;
+        readonly TranslateTransform slide=new TranslateTransform();
+        readonly DispatcherTimer dockTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(2)};
+        readonly DispatcherTimer panelTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(5)};
+        bool idle,transferring;
+        Rect WorkArea() {
+            var source=PresentationSource.FromVisual(this);
+            if(source==null) return SystemParameters.WorkArea;
+            var r=Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
+            return Rect.Transform(new Rect(r.X,r.Y,r.Width,r.Height),source.CompositionTarget.TransformFromDevice);
+        }
+        void DockBall() {
+            dockTimer.Stop();
+            if(!idle || quitting || disc.IsMouseCaptured || choices.IsOpen) return;
+            var r=WorkArea();
+            bool right=Left+Width/2>=r.Left+r.Width/2;
+            Left=right?r.Right-Width:r.Left;
+            Top=Math.Max(r.Top,Math.Min(Top,r.Bottom-Height));
+            slide.X=(right?1:-1)*((Width+disc.Width)/2-16);
+        }
+        void Expand() {
+            dockTimer.Stop();
+            slide.X=0;
+        }
+        void MoveBall(Vector delta) {
+            var r=WorkArea();
+            double x=dragStart.X+delta.X;
+            Left=Math.Max(r.Left,Math.Min(x,r.Right-Width));
+            Top=Math.Max(r.Top,Math.Min(dragStart.Y+delta.Y,r.Bottom-Height));
+            slide.X=idle?Math.Max(-50,Math.Min(50,x-Left)):0;
+        }
+        void SchedulePanelClose() {
+            panelTimer.Stop();
+            if(!quitting && panel.IsVisible && !panel.IsMouseOver && !choices.IsOpen &&
+               last==null && !transferring && capture==null && !saving) panelTimer.Start();
+        }
         string last;
         static Brush Ink(string code) {return (Brush)new BrushConverter().ConvertFromString(code);}
         static Brush Fade(string top,string bottom) {
@@ -111,7 +167,7 @@ namespace EchoTap {
             return new TextBlock {Text=text,FontSize=size,Foreground=ink,VerticalAlignment=VerticalAlignment.Center,FontWeight=FontWeights.SemiBold};
         }
         static void SetButton(Button b,string title,Action click,bool main=false) {
-            b.Content=title; b.Foreground=Brushes.White; b.Background=Ink(main?"#6653DA":"#333448");
+            b.Content=title; b.Foreground=Brushes.White; b.Background=Ink(main?"#466879":"#303D49");
             b.Padding=new Thickness(11,7,11,7); b.Margin=new Thickness(0,0,6,0);
             b.BorderThickness=new Thickness(0); b.Cursor=Cursors.Hand;
             b.Click+=delegate {click();};
@@ -119,7 +175,7 @@ namespace EchoTap {
         static Button Cmd(string text,Action call) {var b=new Button();SetButton(b,text,call);return b;}
         public Widget(Options options) {
             prefs=options;
-            WindowStyle=WindowStyle.None; AllowsTransparency=true; Background=Brushes.Transparent;
+            WindowStyle=WindowStyle.None; AllowsTransparency=true; Background=null;
             Width=Height=76; Topmost=true; ShowInTaskbar=false; ShowActivated=false; Title="EchoTap";
             var area=SystemParameters.WorkArea;
             Left=prefs.X<0?area.Right-110:Math.Max(area.Left,Math.Min(prefs.X,area.Right-Width));
@@ -127,43 +183,54 @@ namespace EchoTap {
             var layout=new Grid();
             layout.Children.Add(pulse);layout.Children.Add(disc);
             Content=layout; Cursor=Cursors.Hand;
-            layout.RenderTransformOrigin=new Point(.5,.5);
-            layout.RenderTransform=zoom;
-            disc.Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=9,ShadowDepth=2,Opacity=.23};
-            disc.MouseLeftButtonDown+=(s,e)=>{origin=PointToScreen(e.GetPosition(this)); dragged=false; disc.CaptureMouse();};
+            disc.Effect=new System.Windows.Media.Effects.DropShadowEffect {BlurRadius=10,ShadowDepth=1,Opacity=.12};
+            disc.RenderTransform=slide;
+            dockTimer.Tick+=delegate {DockBall();};
+            disc.MouseLeftButtonDown+=(s,e)=>{
+                dockTimer.Stop();
+                origin=PointToScreen(e.GetPosition(this));
+                dragStart=new Point(Left+slide.X,Top);
+                dragged=false; disc.CaptureMouse();
+            };
+            disc.LostMouseCapture+=delegate {if(idle && !quitting) dockTimer.Start();};
             disc.MouseMove+=(s,e)=>{
                 if(!disc.IsMouseCaptured || e.LeftButton!=MouseButtonState.Pressed) return;
                 var delta=PointToScreen(e.GetPosition(this))-origin;
                 if(!dragged && delta.Length<4) return;
-                dragged=true;origin+=delta;
+                dragged=true;
                 delta=PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice.Transform(delta);
-                Left+=delta.X; Top+=delta.Y;
+                MoveBall(delta);
             };
             disc.MouseLeftButtonUp+=delegate {
                 if(!disc.IsMouseCaptured) return;
                 disc.ReleaseMouseCapture();
-                if(dragged) {prefs.X=Left;prefs.Y=Top;prefs.Store();}
+                if(dragged) {Expand(); if(idle) dockTimer.Start(); prefs.X=Left;prefs.Y=Top;prefs.Store();}
                 else if(panel.IsVisible) panel.Hide(); else OpenPanel();
             };
             disc.ContextMenu=choices;
-            choices.Opened+=delegate {BuildMenu();};
+            choices.Opened+=delegate {panelTimer.Stop(); BuildMenu();};
             panel=MakePanel();
-            player.MediaEnded+=delegate {player.Close();last=null;};
-            player.MediaFailed+=delegate {last=null;status.Text="无法试听，请在录音目录中打开。";};
+            choices.Closed+=delegate {SchedulePanelClose(); if(idle) dockTimer.Start();};
+            panel.MouseEnter+=delegate {panelTimer.Stop();};
+            panel.MouseLeave+=delegate {SchedulePanelClose();};
+            panel.PreviewKeyDown+=delegate {SchedulePanelClose();};
+            panelTimer.Tick+=delegate {
+                panelTimer.Stop();
+                if(!panel.IsMouseOver && !choices.IsOpen && last==null && !transferring &&
+                   capture==null && !saving && !panel.IsMouseCaptureWithin) panel.Hide();
+                else SchedulePanelClose();
+            };
+            player.MediaEnded+=delegate {player.Close();last=null;SchedulePanelClose();};
+            player.MediaFailed+=delegate {last=null;SchedulePanelClose();status.Text="无法试听，请在录音目录中打开。";};
             timer.Tick+=delegate {Tick();};
-            dismiss.Tick+=delegate {
-                dismiss.Stop();
-                int ticket=++transition;
-                var fade=new DoubleAnimation(0,TimeSpan.FromMilliseconds(240));
-                fade.Completed+=delegate {
-                    if(ticket==transition && !quitting && capture==null && !saving) Hide();
-                };
-                BeginAnimation(OpacityProperty,fade);
+            resetBadge.Tick+=delegate {
+                resetBadge.Stop();
+                if(!quitting && capture==null && !saving) ShowIdle();
             };
             Closing+=(s,e)=>{
                 if(saving){e.Cancel=true;return;}
                 if(capture!=null && !quitting){e.Cancel=true; Toggle();return;}
-                quitting=true; timer.Stop(); dismiss.Stop(); player.Close();
+                quitting=true; panelTimer.Stop(); dockTimer.Stop(); StopMotion(); timer.Stop(); resetBadge.Stop(); player.Close();
                 tray.Visible=false;
                 if(tray.ContextMenu!=null) tray.ContextMenu.Dispose();
                 if(tray.Icon!=null) tray.Icon.Dispose();
@@ -175,8 +242,11 @@ namespace EchoTap {
             status.Text="按录音键开始说话，再按一次结束。";
         }
         public void Start() {
-            // Keep the native handle for hotkeys, without showing a window at startup.
-            new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
+            Application.Current.Exit+=delegate {playback.Dispose();};
+            Application.Current.SessionEnding+=delegate {playback.Dispose();};
+            Application.Current.DispatcherUnhandledException+=delegate {playback.Dispose();};
+            Show();
+            ShowIdle();
             buttons=new Buttons(this,Toggle);
             tray.Icon=System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
             tray.Text="EchoTap · 单击打开录音面板";
@@ -192,42 +262,54 @@ namespace EchoTap {
                 OpenPanel();
             }
         }
-        void Reveal() {
-            bool animate=!IsVisible || dismiss.IsEnabled || Opacity<1;
-            ++transition;
-            dismiss.Stop();
-            BeginAnimation(OpacityProperty,null);
-            if(!animate) return;
-            var time=TimeSpan.FromMilliseconds(160);
-            var scale=new DoubleAnimation(.83,1,time) {EasingFunction=new QuadraticEase {EasingMode=EasingMode.EaseOut}};
-            zoom.BeginAnimation(ScaleTransform.ScaleXProperty,scale);
-            zoom.BeginAnimation(ScaleTransform.ScaleYProperty,scale);
-            BeginAnimation(OpacityProperty,new DoubleAnimation(0,1,time));
-            if(!IsVisible) Show();
+        void ShowIdle() {
+            ToolTip="单击打开录音面板 · 右键设置 · 拖动调整位置";
+            disc.Background=Fade("#7692A1","#435F70");
+            var bars=new StackPanel {Orientation=Orientation.Horizontal,
+                HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+            foreach(int height in new[]{10,20,28,17,9})
+                bars.Children.Add(new Rectangle {Width=4,Height=height,RadiusX=2,RadiusY=2,
+                    Fill=Brushes.White,Margin=new Thickness(1.5,0,1.5,0),VerticalAlignment=VerticalAlignment.Center});
+            disc.Child=bars; idle=true; DockBall();
         }
-        void StartMeter() {
-            disc.Background=Fade("#9687FF","#503BCD");
+        void StartMeter() { idle=false; Expand(); panelTimer.Stop();
+            StopMotion();
+            disc.Background=Fade("#7692A1","#435F70");
             disc.Child=meter=new WaveMeter();
             pulse.Width=pulse.Height=60;
+            pulse.Opacity=.12;
             pulse.Visibility=Visibility.Visible;
-            Reveal();
+            previousTime=0;
+            animation.Restart();
+            CompositionTarget.Rendering+=RenderMeter;
+            resetBadge.Stop();
         }
         void MeterFrame(int peak,string stamp) {
-            double level=meter.Update(peak,stamp);
-            pulse.Width=pulse.Height=60+14*level;
-            pulse.Opacity=.17+.18*level;
+            meter.Update(peak,stamp);
         }
-        void Badge(string text,bool ok) {
+        void RenderMeter(object sender,EventArgs args) {
+            double now=animation.Elapsed.TotalSeconds;
+            double level=meter.Animate(now-previousTime);
+            previousTime=now;
+            pulse.Width=pulse.Height=60+7*level;
+            pulse.Opacity=.12+.08*level;
+        }
+        void StopMotion() {
+            CompositionTarget.Rendering-=RenderMeter;
+            animation.Stop();
+        }
+        void Badge(string text,bool ok) { idle=false; Expand();
+            StopMotion();
             pulse.Visibility=Visibility.Hidden;
-            disc.Background=ok?Fade("#2BB98F","#167A73"):Fade("#FF785D","#D63051");
+            disc.Background=ok?Fade("#6C9392","#426969"):Fade("#BC8072","#91584E");
             var l=Label(text,text.Length>4?13:18,Brushes.White);
             l.HorizontalAlignment=HorizontalAlignment.Center; disc.Child=l;
-            Reveal();
+            resetBadge.Stop();
         }
         void Report(string text,string sign,bool ok) {
             status.Text=text; ToolTip=text; Badge(sign,ok);
-            dismiss.Interval=TimeSpan.FromMilliseconds(ok?650:2400);
-            dismiss.Start();
+            resetBadge.Interval=TimeSpan.FromMilliseconds(ok?650:2400);
+            resetBadge.Start();
         }
         Window MakePanel() {
             var w=new Window {Title="EchoTap 2.0",WindowStyle=WindowStyle.None,AllowsTransparency=true,Background=Brushes.Transparent,
@@ -249,15 +331,15 @@ namespace EchoTap {
             stack.Children.Add(new ScrollViewer {Content=rows,Height=206,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
             w.KeyDown+=(s,e)=>{if(e.Key==Key.Escape) w.Hide();};
             w.Closing+=(s,e)=>{if(!quitting){e.Cancel=true;w.Hide();}};
-            w.IsVisibleChanged+=delegate {if(!w.IsVisible) {player.Close();last=null;}};
+            w.IsVisibleChanged+=delegate {if(!w.IsVisible) {panelTimer.Stop();player.Close();last=null;}};
             return w;
         }
         void OpenPanel() {
             Refresh();
-            var r=SystemParameters.WorkArea;
+            var r=WorkArea();
             panel.Left=Math.Max(r.Left,Math.Min(Left+Width-panel.Width,r.Right-panel.Width));
             panel.Top=Math.Max(r.Top,Math.Min(Top>panel.Height+10?Top-panel.Height-6:Top+Height,r.Bottom-panel.Height));
-            panel.Show(); panel.Activate();
+            panel.Show(); panel.Activate(); SchedulePanelClose();
         }
         void Refresh() {
             rows.Children.Clear();
@@ -267,8 +349,8 @@ namespace EchoTap {
                     var copy=Cmd("复制",()=>{try { Destination.Copy(path);status.Text="已复制录音";}catch(Exception){status.Text="剪贴板繁忙，请拖入录音。";}});
                     var play=Cmd("试听",()=>{
                         if(capture!=null) return;
-                        if(last==path){player.Close();last=null;return;}
-                        last=path;player.Open(new Uri(path));player.Play();
+                        if(last==path){player.Close();last=null;SchedulePanelClose();return;}
+                        panelTimer.Stop();last=path;player.Open(new Uri(path));player.Play();
                     });
                     DockPanel.SetDock(copy,Dock.Right);DockPanel.SetDock(play,Dock.Right);
                     row.Children.Add(copy);row.Children.Add(play);
@@ -276,7 +358,11 @@ namespace EchoTap {
                     name.Cursor=Cursors.Hand;
                     name.MouseMove+=(s,e)=>{
                         if(e.LeftButton==MouseButtonState.Pressed && File.Exists(path))
-                            DragDrop.DoDragDrop(name,new DataObject(DataFormats.FileDrop,new string[]{path}),DragDropEffects.Copy);
+                        {
+                            transferring=true; panelTimer.Stop();
+                            try {DragDrop.DoDragDrop(name,new DataObject(DataFormats.FileDrop,new string[]{path}),DragDropEffects.Copy);}
+                            finally {transferring=false; SchedulePanelClose();}
+                        }
                     };
                     row.Children.Add(name);rows.Children.Add(row);
                 }
@@ -309,8 +395,25 @@ namespace EchoTap {
                 input.Items.Add(Item(Capture.DeviceName(i),()=>prefs.Device=id,prefs.Device==id));
             }
             choices.Items.Add(input);
-            choices.Items.Add(Item("自动贴入 ChatGPT / Codex",()=>{prefs.Paste=!prefs.Paste;if(prefs.Paste)prefs.Copy=true;},prefs.Paste));
-            choices.Items.Add(Item("自动复制文件",()=>{prefs.Copy=!prefs.Copy;if(!prefs.Copy)prefs.Paste=false;},prefs.Copy));
+            var sound=new MenuItem {Header="录音时的系统音量",IsEnabled=capture==null};
+            foreach(PlaybackMode mode in Enum.GetValues(typeof(PlaybackMode))) {
+                string label=mode==PlaybackMode.Reduce?"降低 80%":mode==PlaybackMode.Mute?"静音":"保持不变";
+                sound.Items.Add(Item(label,()=>prefs.PlaybackVolume=mode,prefs.PlaybackVolume==mode));
+            }
+            choices.Items.Add(sound);
+            choices.Items.Add(Item("自动贴入",()=>{prefs.Paste=!prefs.Paste;if(prefs.Paste)prefs.Copy=true;},prefs.Paste));
+            var apps=new MenuItem {Header="按应用设置贴入方式",IsEnabled=!saving && capture==null};
+            for(int i=0;i<PasteProfiles.Titles.Length;i++) {
+                int id=i;
+                var entry=new MenuItem {Header=PasteProfiles.Titles[id]};
+                foreach(PasteStyle style in Enum.GetValues(typeof(PasteStyle))) {
+                    string label=style==PasteStyle.File?"录音文件":style==PasteStyle.Path?"本机路径（含用户名）":"仅复制，不贴入";
+                    entry.Items.Add(Item(label,()=>prefs.Profiles.Set(id,style),prefs.Profiles.For(id)==style));
+                }
+                apps.Items.Add(entry);
+            }
+            choices.Items.Add(apps);
+            choices.Items.Add(Item("自动复制",()=>{prefs.Copy=!prefs.Copy;if(!prefs.Copy)prefs.Paste=false;},prefs.Copy));
             choices.Items.Add(Item("优先保存 MP3",()=>prefs.Mp3=!prefs.Mp3,prefs.Mp3));
             choices.Items.Add(Item("仅保留最近 20 条新版录音",()=>prefs.Limit=!prefs.Limit,prefs.Limit));
             choices.Items.Add(Item("打开录音目录",ShowFolder));
@@ -321,7 +424,9 @@ namespace EchoTap {
             if(target!=null) target.Check();
             if(capture==null) return;
             try {
+                double before=capture.Seconds;
                 capture.Read();
+                if(capture.Seconds==before) return;
                 int t=(int)capture.Seconds;
                 if(t>=1800){Toggle();return;}
                 string stamp=(t/60)+":"+(t%60).ToString("00");
@@ -330,6 +435,7 @@ namespace EchoTap {
             } catch(Exception ex) {Release();Report(ex.Message,"!",false);}
         }
         void Release() {
+            playback.Dispose();
             if(capture!=null) capture.Dispose();
             timer.Stop();capture=null;target=null;action.Content="开始录音";
         }
@@ -339,16 +445,19 @@ namespace EchoTap {
                 try {
                     player.Close();last=null;
                     target=new Destination();
+                    try {playback.Begin(prefs.PlaybackVolume);}
+                    catch(System.Runtime.InteropServices.COMException) {playback.Dispose();}
                     capture=new Capture(prefs.Device);
                     ToolTip="录音中 · 再按一次结束";
                     StartMeter();timer.Start();
                     action.Content="停止录音";
-                } catch(Exception ex){Release(); Report(ex.Message,"!",false);}
+                } catch(Exception ex){Release(); SchedulePanelClose(); Report(ex.Message,"!",false);}
                 return;
             }
             saving=true;action.IsEnabled=false;
             try {
                 byte[] samples=capture.Finish();
+                playback.Dispose();
                 capture.Dispose();capture=null;
                 if(samples.Length<17640) {Report("录音太短，未保存。","!",false);return;}
                 Badge("···",true);status.Text="正在保存…";
@@ -356,22 +465,28 @@ namespace EchoTap {
                 string file=await Task.Run(()=>Library.Save(samples,mp3,limit));
                 if(panel.IsVisible) Refresh();
                 bool copied=false,pasted=false;
+                target.Check();
+                var mode=target.Valid && prefs.Paste ? prefs.Profiles.For(target.Client) : PasteStyle.Manual;
+                try {
                 if(prefs.Copy && target.Sequence==Destination.GetClipboardSequenceNumber()) {
                     for(int i=0;i<3;i++) {
                         if(target.Sequence!=Destination.GetClipboardSequenceNumber()) break;
-                        try {Destination.Copy(file); copied=true; break;}
+                        try {Destination.Copy(file,mode); copied=true; break;}
                         catch(System.Runtime.InteropServices.ExternalException){}
                         await Task.Delay(45);
                     }
                     uint current=Destination.GetClipboardSequenceNumber();
-                    if(copied && prefs.Paste && target.Valid){
+                    if(copied && prefs.Paste && target.Valid && mode!=PasteStyle.Manual){
                         await Task.Delay(85);
-                        if(prefs.Paste) pasted=target.TryPaste(file,current);
+                        if(prefs.Paste) pasted=target.TryPaste(file,current,mode);
                     }
                 }
-                Report(pasted?"已按 Ctrl+V，请检查附件。":copied?"已复制，可按 Ctrl+V。":"已保存，可从面板拖入。","✓",true);
+                } catch(System.Runtime.InteropServices.ExternalException) {pasted=false;}
+
+                string hint=mode==PasteStyle.Path?"已按 Ctrl+V，请检查本机路径。":"已按 Ctrl+V，请检查附件。";
+                Report(pasted?hint:copied?"已复制，可按 Ctrl+V。":"已保存，可从录音面板找回。","✓",true);
             } catch(Exception ex) {Report(ex.Message,"!",false);}
-            finally {Release();saving=false;action.IsEnabled=true;}
+            finally {Release();saving=false;action.IsEnabled=true;SchedulePanelClose();}
         }
     }
 
@@ -394,5 +509,3 @@ namespace EchoTap {
         }
     }
 }
-
-

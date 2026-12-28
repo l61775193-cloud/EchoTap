@@ -74,6 +74,41 @@ namespace EchoTap {
         }
     }
 
+    public enum PasteStyle { File, Path, Manual }
+    public class PasteProfiles {
+        public PasteStyle OpenAI, Claude, DSH, T3, Antigravity;
+        internal static readonly string[] Titles={"ChatGPT / Codex","Claude","DeepSeek Harness (DSH)","T3 Code","Antigravity"};
+        internal static int Identify(string name) {
+            switch((name??"").ToLowerInvariant()) {
+                case "chatgpt": case "codex":return 0;
+                case "claude":return 1;
+                case "deepseek harness":return 2;
+                case "t3 code (beta)":case "t3 code":case "t3code":return 3;
+                case "antigravity":return 4;
+                default:return -1;
+            }
+        }
+        internal PasteStyle For(int client) {
+            switch(client) {
+                case 0:return OpenAI;
+                case 1:return Claude;
+                case 2:return DSH;
+                case 3:return T3;
+                case 4:return Antigravity;
+                default:return PasteStyle.Manual;
+            }
+        }
+        internal void Set(int client,PasteStyle style) {
+            switch(client) {
+                case 0:OpenAI=style;break;
+                case 1:Claude=style;break;
+                case 2:DSH=style;break;
+                case 3:T3=style;break;
+                case 4:Antigravity=style;break;
+            }
+        }
+    }
+
     sealed class Destination {
         [StructLayout(LayoutKind.Sequential)]
         struct Focus {
@@ -94,6 +129,7 @@ namespace EchoTap {
         [DllImport("user32")] static extern uint SendInput(uint count,Stroke[] list,int size);
         readonly IntPtr window,control;
         readonly int process;
+        public readonly int Client=-1;
         public readonly uint Sequence;
         public bool Valid {get;private set;}
         public Destination() {
@@ -105,12 +141,12 @@ namespace EchoTap {
             if(thread==0 || !GetGUIThreadInfo(thread,ref state) || state.control==IntPtr.Zero) return;
             control=state.control;
             try {
-                using(var p=Process.GetProcessById(process)) Valid=Allowed(p.ProcessName);
+                using(var p=Process.GetProcessById(process)) Client=PasteProfiles.Identify(p.ProcessName);
+                Valid=Client>=0;
             } catch(Exception) { Valid=false; }
         }
         internal static bool Allowed(string name) {
-            return String.Equals(name,"ChatGPT",StringComparison.OrdinalIgnoreCase) ||
-                   String.Equals(name,"Codex",StringComparison.OrdinalIgnoreCase);
+            return PasteProfiles.Identify(name)>=0;
         }
         public void Check() {
             if(!Valid) return;
@@ -120,14 +156,19 @@ namespace EchoTap {
             Valid=GetForegroundWindow()==window && tid!=0 && pid==process &&
                 GetGUIThreadInfo(tid,ref state) && state.control==control;
         }
-        public static void Copy(string file) {
-            Clipboard.SetFileDropList(new StringCollection {file});
+        public static void Copy(string file,PasteStyle mode=PasteStyle.File) {
+            if(mode==PasteStyle.Path) Clipboard.SetText(file);
+            else Clipboard.SetFileDropList(new StringCollection {file});
         }
-        public bool TryPaste(string file,uint expected) {
+        public bool TryPaste(string file,uint expected,PasteStyle mode) {
             try {
-                if(!Valid || expected==0 || expected!=GetClipboardSequenceNumber()) return false;
-                var list=Clipboard.GetFileDropList();
-                if(list.Count!=1 || !String.Equals(file,list[0],StringComparison.OrdinalIgnoreCase)) return false;
+                if(!Valid || mode==PasteStyle.Manual || expected==0 || expected!=GetClipboardSequenceNumber()) return false;
+                if(mode==PasteStyle.Path) {
+                    if(Clipboard.GetText()!=file) return false;
+                } else {
+                    var list=Clipboard.GetFileDropList();
+                    if(list.Count!=1 || !String.Equals(file,list[0],StringComparison.OrdinalIgnoreCase)) return false;
+                }
                 foreach(int key in new[]{1,16,17,18,86,91,92}) if(Buttons.GetAsyncKeyState(key)<0) return false;
                 Check();
                 if(!Valid || expected!=GetClipboardSequenceNumber()) return false;

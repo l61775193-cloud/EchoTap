@@ -13,6 +13,20 @@ namespace EchoTap {
         static int Main() {
             string folder=Path.Combine(Path.GetTempPath(),"EchoTap-test-"+Guid.NewGuid().ToString("N"));
             try {
+                Check(Playback.Unchanged(Playback.Target(.55f,PlaybackMode.Reduce),.11f),"relative volume reduction");
+                Check(Playback.Target(.55f,PlaybackMode.Mute)==0 && Playback.Target(.55f,PlaybackMode.Keep)==.55f,"mute and keep modes");
+                Check(!Playback.Unchanged(.30f,.11f),"respect manual volume changes");
+                var slow=new Motion(0);
+                var fast=new Motion(0);
+                for(int i=1;i<=30;i++){
+                    double last=slow.Value;
+                    slow.Advance(1,1.0/60);
+                    fast.Advance(1,1.0/120);
+                    fast.Advance(1,1.0/120);
+                    if(slow.Value<last || slow.Value>1 || Math.Abs(slow.Value-fast.Value)>.00001)
+                        throw new Exception("inconsistent animation");
+                }
+                Check(slow.Value>.99,"smooth response at 60 and 120 Hz");
                 var meter=new WaveLevels();
                 meter.Push(0);
                 double rest=meter.Height(2);
@@ -27,6 +41,28 @@ namespace EchoTap {
                 Check(!Buttons.Take(120,2,false),"keyboard mode");
                 Check(Destination.Allowed("ChatGPT") && Destination.Allowed("codex"),"chat applications");
                 Check(!Destination.Allowed("ChatGPT-helper") && !Destination.Allowed("Explorer"),"other applications");
+                var profiles=new PasteProfiles();
+                string[] targets={"ChatGPT","Claude","DeepSeek Harness","T3 Code (Beta)","Antigravity"};
+                for(int i=0;i<targets.Length;i++) {
+                    Check(PasteProfiles.Identify(targets[i])==i && profiles.For(i)==PasteStyle.File,targets[i]+" file mode");
+                    profiles.Set(i,PasteStyle.Path);
+                }
+                Check(!Destination.Allowed("Claude-ssh-proxy") && !Destination.Allowed("T3 Code Helper")
+                    && !Destination.Allowed("Antigravity Helper") && !Destination.Allowed("dsh")
+                    && profiles.For(-1)==PasteStyle.Manual,"unknown apps and terminal helpers excluded");
+                profiles.Set(3,PasteStyle.Manual);
+                var serializer=new System.Xml.Serialization.XmlSerializer(typeof(Options));
+                using(var stream=new MemoryStream()){
+                    serializer.Serialize(stream,new Options{Profiles=profiles});
+                    stream.Position=0;
+                    var saved=((Options)serializer.Deserialize(stream)).Profiles;
+                    Check(saved.T3==PasteStyle.Manual && saved.Antigravity==PasteStyle.Path
+                        && saved.Claude==PasteStyle.Path && saved.DSH==PasteStyle.Path,"independent settings round trip");
+                }
+                using(var oldSettings=new StringReader("<Options><Button>2</Button></Options>")){
+                    var opts=(Options)serializer.Deserialize(oldSettings);
+                    Check(opts.Button==2 && opts.Profiles.Claude==PasteStyle.File,"old preferences upgrade");
+                }
                 Library.Folder=folder;
                 var samples=new byte[88200];
                 for(int i=0;i<samples.Length;i+=2) {
