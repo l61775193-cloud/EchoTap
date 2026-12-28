@@ -13,6 +13,15 @@ namespace EchoTap {
         static int Main() {
             string folder=Path.Combine(Path.GetTempPath(),"EchoTap-test-"+Guid.NewGuid().ToString("N"));
             try {
+                var meter=new WaveLevels();
+                meter.Push(0);
+                double rest=meter.Height(2);
+                meter.Push(30000);
+                Check(meter.Height(2)>rest+10 && meter.Height(0)==rest,"voice attack and delayed outer bars");
+                for(int i=0;i<8;i++) meter.Push(32768);
+                Check(meter.Height(2)<=26 && meter.Height(4)>rest,"loud input stays in bounds");
+                for(int i=0;i<26;i++) meter.Push(0);
+                Check(meter.Height(2)<rest+.05 && meter.Height(0)<rest+.05,"silence settles");
                 Check(Buttons.Take(2,2,false) && !Buttons.Take(2,1,false),"side button isolation");
                 Check(!Buttons.Take(2,2,true),"shift bypass");
                 Check(!Buttons.Take(120,2,false),"keyboard mode");
