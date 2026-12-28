@@ -1,22 +1,13 @@
-# Personal configs, API keys, local notes, and recordings
+bin/
+obj/
+.vs/
+recordings/
+preferences.xml
+*.wav
+*.mp3
+*.zip
 config.json
 hotwords.json
-recordings/
-models/
-*.mp3
-*.wav
-*.zip
+*.user
+*.log
 .env
-local_notes/
-error.log
-*.bak*
-
-# Python & build artifacts
-__pycache__/
-*.py[cod]
-venv/
-.venv/
-build/
-dist/
-.DS_Store
-Thumbs.db
