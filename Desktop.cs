@@ -23,10 +23,29 @@ namespace EchoTap {
         IntPtr hook;
         int mode, held;
         bool active;
+        readonly DispatcherTimer health=new DispatcherTimer {Interval=TimeSpan.FromSeconds(1)};
+        System.Drawing.Point previous;
+        bool received;
+        internal static bool NeedsRepair(bool moved,bool eventSeen) {
+            return moved && !eventSeen;
+        }
+        void CheckMouse(object sender,EventArgs args) {
+            var current=System.Windows.Forms.Cursor.Position;
+            if(NeedsRepair(current!=previous,received)) {
+                var fresh=SetWindowsHookExW(14,handler,GetModuleHandleW(IntPtr.Zero),0);
+                if(fresh!=IntPtr.Zero) {
+                    UnhookWindowsHookEx(hook);
+                    hook=fresh;
+                    held=0;
+                }
+            }
+            previous=current;
+            received=false;
+        }
         public Buttons(Window window,Action trigger) {
             source=HwndSource.FromHwnd(new WindowInteropHelper(window).Handle);
             source.AddHook(Message);
-            handler=Mouse;
+            handler=Mouse; health.Tick+=CheckMouse;
             toggle=trigger;
         }
         // Choices 1/2 are mouse buttons. Higher values are function-key virtual codes.
@@ -39,6 +58,14 @@ namespace EchoTap {
                 if(hook==IntPtr.Zero) return false;
             }
             if(mode>2) UnregisterHotKey(source.Handle,mode);
+            if(value>2) {
+                health.Stop();
+                if(hook!=IntPtr.Zero) { UnhookWindowsHookEx(hook); hook=IntPtr.Zero; }
+            } else {
+                previous=System.Windows.Forms.Cursor.Position;
+                health.Start();
+            }
+            held=0;
             mode=value;
             return true;
         }
@@ -50,11 +77,11 @@ namespace EchoTap {
             return !shift && choice==button && (button==1 || button==2);
         }
         IntPtr Mouse(int code,IntPtr msg,IntPtr info) {
-            int m=msg.ToInt32();
+            received=true; int m=msg.ToInt32();
             if(code>=0 && (m==0x20B || m==0x20C)) {
                 int button=(int)(ushort)Marshal.ReadInt16(info,10);
-                if(held!=0 && held==button) {
-                    if(m==0x20C) held=0;
+                if(m==0x20C && held==button) {
+                    held=0;
                     return new IntPtr(1);
                 }
                 if(m==0x20B && Take(mode,button,GetAsyncKeyState(16)<0)) {
@@ -70,7 +97,7 @@ namespace EchoTap {
         public void Dispose() {
             if(mode>2) UnregisterHotKey(source.Handle,mode);
             if(hook!=IntPtr.Zero) UnhookWindowsHookEx(hook);
-            source.RemoveHook(Message);
+            health.Stop(); health.Tick-=CheckMouse; source.RemoveHook(Message);
         }
     }
 

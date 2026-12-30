@@ -1,10 +1,14 @@
 <p align="center"><img alt="EchoTap 录音时的动态声波和计时，模拟音量演示" src="echotap-live.gif" width="192"></p>
 
-# EchoTap 2.0.9 · 轻点录音
+# EchoTap 2.0.10 · 轻点录音
 
 用鼠标侧键录音，结束时尝试将录音贴进聊天输入框。检查附件后，由你决定是否发送。
 
 **[查看 GitHub 已发布版本](https://github.com/l61775193-cloud/EchoTap/releases/latest)**　·　[反馈问题](https://github.com/l61775193-cloud/EchoTap/issues)
+
+## 2.0.10 更新
+
+修复鼠标侧键松开信号丢失后，下次按键可能无响应的问题。如果侧键失灵，移动鼠标并稍等一秒，程序会尝试恢复监听。再按一次侧键，检查是否出现声波和计时。
 
 ## 开始使用
 

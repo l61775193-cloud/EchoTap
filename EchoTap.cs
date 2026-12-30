@@ -16,8 +16,8 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("EchoTap")]
 [assembly: AssemblyProduct("EchoTap")]
-[assembly: AssemblyVersion("2.0.9.0")]
-[assembly: AssemblyFileVersion("2.0.9.0")]
+[assembly: AssemblyVersion("2.0.10.0")]
+[assembly: AssemblyFileVersion("2.0.10.0")]
 
 namespace EchoTap {
     // One level per 50 ms of microphone input. The middle bar leads,

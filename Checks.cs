@@ -37,6 +37,7 @@ namespace EchoTap {
                 for(int i=0;i<26;i++) meter.Push(0);
                 Check(meter.Height(2)<rest+.05 && meter.Height(0)<rest+.05,"silence settles");
                 Check(Buttons.Take(2,2,false) && !Buttons.Take(2,1,false),"side button isolation");
+                Check(Buttons.NeedsRepair(true,false) && !Buttons.NeedsRepair(true,true) && !Buttons.NeedsRepair(false,false),"restore only after missing mouse movement");
                 Check(!Buttons.Take(2,2,true),"shift bypass");
                 Check(!Buttons.Take(120,2,false),"keyboard mode");
                 Check(Destination.Allowed("ChatGPT") && Destination.Allowed("codex"),"chat applications");
